@@ -9,7 +9,12 @@ import {
 import { formatFetchError } from "@/lib/api/errors";
 import { mapApiAnomaliesToUi } from "@/lib/mappers/anomalyMapper";
 import { mockAnomalyHistResponse } from "@/lib/mock/anomalyHistResponse";
-import { getLiveAnomalyById } from "@/lib/store/anomalyStore";
+import {
+  getLiveAnomalyById,
+  markAnomalyReviewed,
+  mergeHistoryWithStore,
+  upsertLiveAnomaly,
+} from "@/lib/store/anomalyStore";
 import type { AnomalyHistResponse } from "@/types/api";
 import type { AnomaliesResult, Anomaly } from "@/types/anomaly";
 
@@ -51,7 +56,7 @@ async function fetchAnomalyHistFromApi(): Promise<AnomalyHistResponse> {
   };
 }
 
-/** Client-only: initial page load from anomaly_hist. */
+/** Client-only: initial page load from anomaly_hist, merged with local store. */
 export async function fetchAnomaliesClient(): Promise<AnomaliesResult> {
   try {
     if (USE_MOCK_API) {
@@ -62,8 +67,27 @@ export async function fetchAnomaliesClient(): Promise<AnomaliesResult> {
       ? mockAnomalyHistResponse
       : await fetchAnomalyHistFromApi();
 
+    const history = mapApiAnomaliesToUi(response?.anomalies);
+    const anomalies = mergeHistoryWithStore(history);
+
+    // Seed store with history rows so Accept/Reject can always upsert by id.
+    history.forEach((anomaly) => {
+      const existing = getLiveAnomalyById(anomaly.id);
+      if (!existing) {
+        upsertLiveAnomaly(anomaly);
+      } else if (existing.verdict?.trim()) {
+        // Keep reviewed local state over raw hist until backend catches up.
+        upsertLiveAnomaly({
+          ...anomaly,
+          ...existing,
+          source: "history",
+          verdict: existing.verdict,
+        });
+      }
+    });
+
     const result: AnomaliesResult = {
-      anomalies: mapApiAnomaliesToUi(response?.anomalies),
+      anomalies,
       error: null,
       source: USE_MOCK_API ? "mock" : "api",
     };
@@ -75,7 +99,7 @@ export async function fetchAnomaliesClient(): Promise<AnomaliesResult> {
     console.error("[client][anomaly_hist] fetch failed:", error);
 
     return {
-      anomalies: [],
+      anomalies: mergeHistoryWithStore([]),
       error: formatFetchError(error),
       source: USE_MOCK_API ? "mock" : "api",
     };
@@ -88,12 +112,14 @@ export async function fetchAnomalyByIdClient(id: string): Promise<{
 }> {
   const liveAnomaly = getLiveAnomalyById(id);
   if (liveAnomaly) {
-    logClient("anomaly_lookup", `live anomaly id=${id}`, liveAnomaly);
+    logClient("anomaly_lookup", `store anomaly id=${id}`, liveAnomaly);
     return { anomaly: liveAnomaly, error: null };
   }
 
   const result = await fetchAnomaliesClient();
-  const anomaly = result.anomalies.find((item) => item.id === id);
+  const anomaly =
+    getLiveAnomalyById(id) ??
+    result.anomalies.find((item) => item.id === id);
 
   logClient("anomaly_lookup", `history anomaly id=${id}`, {
     anomaly,
@@ -107,43 +133,59 @@ export async function fetchAnomalyByIdClient(id: string): Promise<{
 }
 
 export type AnomalyEventUpdatePayload = {
+  anomalyId: string;
   sessionId: string;
   verdict: "accepted" | "rejected";
 };
 
-/** Client-only: submit accept/reject verdict for an anomaly session. */
+/**
+ * Submit accept/reject, then persist verdict into the shared anomaly store
+ * so list + solution pages agree immediately after navigation.
+ */
 export async function updateAnomalyEventClient(
   payload: AnomalyEventUpdatePayload,
 ): Promise<void> {
+  const body = {
+    sessionId: payload.sessionId,
+    verdict: payload.verdict,
+  };
+
   logClient("anomaly/event/update", "request", {
     method: "POST",
     url: ANOMALY_EVENT_UPDATE_ENDPOINT,
     body: payload,
   });
 
-  if (USE_MOCK_API) {
+  if (!USE_MOCK_API) {
+    const response = await fetch(ANOMALY_EVENT_UPDATE_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+
+    logClient("anomaly/event/update", "response status", {
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText,
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `Failed to update anomaly event (${response.status} ${response.statusText})`,
+      );
+    }
+  } else {
     logClient("anomaly/event/update", "using mock success", payload);
-    return;
   }
 
-  const response = await fetch(ANOMALY_EVENT_UPDATE_ENDPOINT, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
+  const reviewed = markAnomalyReviewed(
+    payload.anomalyId,
+    payload.verdict,
+    payload.sessionId,
+  );
 
-  logClient("anomaly/event/update", "response status", {
-    ok: response.ok,
-    status: response.status,
-    statusText: response.statusText,
-  });
-
-  if (!response.ok) {
-    throw new Error(
-      `Failed to update anomaly event (${response.status} ${response.statusText})`,
-    );
-  }
+  logClient("anomaly/event/update", "persisted local verdict", reviewed);
 }

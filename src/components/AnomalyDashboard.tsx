@@ -6,6 +6,10 @@ import { ApiStatusBanner } from "@/components/ApiStatusBanner";
 import { fetchAnomaliesClient } from "@/lib/api/anomalyClient";
 import { applyReasoningToLiveAnomalies } from "@/lib/mappers/reasoningMapper";
 import { appendLiveAnomalyFromWebSocket } from "@/lib/mappers/websocketMapper";
+import {
+  listStoredAnomalies,
+  subscribeToAnomalies,
+} from "@/lib/store/anomalyStore";
 import { setReasoningEvent } from "@/lib/store/reasoningEventStore";
 import { connectAnomalySocket } from "@/lib/ws/anomalySocket";
 import { connectReasoningSocket } from "@/lib/ws/reasoningSocket";
@@ -34,6 +38,24 @@ export function AnomalyDashboard() {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    return subscribeToAnomalies(() => {
+      setAnomalies((current) => {
+        const storedById = new Map(
+          listStoredAnomalies().map((item) => [item.id, item]),
+        );
+        const patched = current.map(
+          (item) => storedById.get(item.id) ?? item,
+        );
+        const knownIds = new Set(patched.map((item) => item.id));
+        const extras = listStoredAnomalies().filter(
+          (item) => !knownIds.has(item.id),
+        );
+        return extras.length > 0 ? [...extras, ...patched] : patched;
+      });
+    });
   }, []);
 
   const flashUpdatedRow = useCallback((assetId: string) => {

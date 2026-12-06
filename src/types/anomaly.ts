@@ -34,9 +34,12 @@ export function hasReasoningJustification(
   return Boolean(reasoningEvent?.justification?.trim());
 }
 
-/** Final verdict already recorded via anomaly_hist — no further review needed. */
+/**
+ * Final verdict already recorded (from anomaly_hist or a local Accept/Reject).
+ * Any non-empty verdict means the solution page is read-only.
+ */
 export function hasHistoryVerdict(anomaly: Anomaly): boolean {
-  return anomaly.source === "history" && Boolean(anomaly.verdict?.trim());
+  return Boolean(anomaly.verdict?.trim());
 }
 
 /** Review is immediate when anomaly is detected; otherwise requires reasoning justification. */

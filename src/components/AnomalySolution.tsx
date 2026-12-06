@@ -268,6 +268,7 @@ export function AnomalySolution({
 
     try {
       await updateAnomalyEventClient({
+        anomalyId: anomaly.id,
         sessionId: resolveSessionId(anomaly, reasoningEvent),
         verdict: type,
       });

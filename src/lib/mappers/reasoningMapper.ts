@@ -20,6 +20,7 @@ function applyReasoningToLiveAnomaly(
 
   const updated = {
     ...anomaly,
+    sessionId: reasoningEvent.session_id?.trim() || anomaly.sessionId,
     reasoningEvent,
   };
 

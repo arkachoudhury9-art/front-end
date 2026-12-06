@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { PriorityBadge } from "@/components/PriorityBadge";
 import {
-  canReviewAnomaly,
   canViewAnomalySolution,
   hasHistoryVerdict,
   type Anomaly,
