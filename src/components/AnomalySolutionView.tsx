@@ -1,12 +1,17 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { AnomalySolution } from "@/components/AnomalySolution";
 import { ApiStatusBanner } from "@/components/ApiStatusBanner";
 import { PriorityBadge } from "@/components/PriorityBadge";
 import { fetchAnomalyByIdClient } from "@/lib/api/anomalyClient";
 import { applyReasoningToLiveAnomalies } from "@/lib/mappers/reasoningMapper";
-import { getLiveAnomalyById, subscribeToAnomalies } from "@/lib/store/anomalyStore";
+import {
+  getLiveAnomalyById,
+  resolveAnomalyId,
+  subscribeToAnomalies,
+} from "@/lib/store/anomalyStore";
 import { setReasoningEvent } from "@/lib/store/reasoningEventStore";
 import { connectReasoningSocket } from "@/lib/ws/reasoningSocket";
 import type { Anomaly } from "@/types/anomaly";
@@ -33,16 +38,29 @@ function MetaItem({
 }
 
 export function AnomalySolutionView({ anomalyId }: AnomalySolutionViewProps) {
+  const router = useRouter();
   const [anomaly, setAnomaly] = useState<Anomaly | undefined>();
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const syncAnomaly = useCallback(() => {
     const live = getLiveAnomalyById(anomalyId);
-    if (live) {
-      setAnomaly(live);
+    if (!live) {
+      return;
     }
-  }, [anomalyId]);
+
+    setAnomaly(live);
+
+    const canonicalId = resolveAnomalyId(anomalyId);
+    if (live.id && live.id !== anomalyId) {
+      router.replace(`/anomaly/${encodeURIComponent(live.id)}/solution`);
+      return;
+    }
+
+    if (canonicalId !== anomalyId) {
+      router.replace(`/anomaly/${encodeURIComponent(canonicalId)}/solution`);
+    }
+  }, [anomalyId, router]);
 
   useEffect(() => {
     let cancelled = false;
@@ -52,12 +70,17 @@ export function AnomalySolutionView({ anomalyId }: AnomalySolutionViewProps) {
       setAnomaly(result.anomaly);
       setError(result.error);
       setLoading(false);
+
+      const canonical = result.anomaly?.id;
+      if (canonical && canonical !== anomalyId) {
+        router.replace(`/anomaly/${encodeURIComponent(canonical)}/solution`);
+      }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [anomalyId]);
+  }, [anomalyId, router]);
 
   useEffect(() => {
     if (anomaly?.source !== "live") {

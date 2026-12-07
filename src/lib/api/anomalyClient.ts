@@ -110,18 +110,25 @@ export async function fetchAnomalyByIdClient(id: string): Promise<{
   anomaly?: Anomaly;
   error: string | null;
 }> {
-  const liveAnomaly = getLiveAnomalyById(id);
-  if (liveAnomaly) {
-    logClient("anomaly_lookup", `store anomaly id=${id}`, liveAnomaly);
-    return { anomaly: liveAnomaly, error: null };
+  const storedAnomaly = getLiveAnomalyById(id);
+  if (storedAnomaly) {
+    logClient("anomaly_lookup", `store anomaly id=${id}`, {
+      requestedId: id,
+      canonicalId: storedAnomaly.id,
+      anomaly: storedAnomaly,
+    });
+    return { anomaly: storedAnomaly, error: null };
   }
 
+  // Hist fetch reconciles live→hist identities; re-resolve afterward.
   const result = await fetchAnomaliesClient();
   const anomaly =
     getLiveAnomalyById(id) ??
     result.anomalies.find((item) => item.id === id);
 
   logClient("anomaly_lookup", `history anomaly id=${id}`, {
+    requestedId: id,
+    canonicalId: anomaly?.id,
     anomaly,
     error: result.error,
   });

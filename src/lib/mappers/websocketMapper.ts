@@ -3,7 +3,11 @@ import {
   mapSeverityToPriority,
 } from "@/lib/mappers/anomalyMapper";
 import { coalesceStatisticalAnalytics } from "@/lib/mappers/safeDefaults";
-import { upsertLiveAnomaly } from "@/lib/store/anomalyStore";
+import {
+  findStoredLiveByAssetId,
+  pruneDuplicateLiveRowsForAsset,
+  upsertLiveAnomaly,
+} from "@/lib/store/anomalyStore";
 import type { Anomaly, AnomalyPriority, SolutionAction } from "@/types/anomaly";
 import type { AnomalyWebSocketMessage } from "@/types/websocket";
 
@@ -23,6 +27,11 @@ const SOLUTIONS_BY_PRIORITY: Record<AnomalyPriority, SolutionAction[]> = {
   low: [{ id: "monitor", label: "Continue Monitoring" }],
 };
 
+/** Stable client id for a live asset until hist assigns a real id. */
+export function liveAnomalyIdForAsset(assetId: string): string {
+  return `live-${assetId || "unknown"}`;
+}
+
 function defaultSeverityForMessage(message: AnomalyWebSocketMessage): string {
   const status = message.sensor_status ?? "";
 
@@ -40,11 +49,12 @@ function defaultSeverityForMessage(message: AnomalyWebSocketMessage): string {
 
 export function createAnomalyFromWebSocket(
   message: AnomalyWebSocketMessage,
+  existing?: Anomaly,
 ): Anomaly {
   const severity = defaultSeverityForMessage(message);
   const priority = mapSeverityToPriority(severity);
   const assetId = message.asset_id ?? "unknown";
-  const id = `live-${assetId}-${Date.now()}`;
+  const id = existing?.id ?? liveAnomalyIdForAsset(assetId);
 
   return {
     id,
@@ -55,7 +65,7 @@ export function createAnomalyFromWebSocket(
     sensorStatus: message.sensor_status ?? undefined,
     reason: formatAnomalyType(message.anomaly_type),
     confidence: message.confidence ?? 0,
-    sessionId: "",
+    sessionId: existing?.sessionId ?? "",
     statisticalAnalytics: coalesceStatisticalAnalytics(
       message.statistical_analytics,
       {
@@ -67,12 +77,17 @@ export function createAnomalyFromWebSocket(
     ),
     solutions: SOLUTIONS_BY_PRIORITY[priority],
     anomalyDetected: message.anomaly_detected ?? false,
+    reasoningEvent: existing?.reasoningEvent,
     source: "live",
-    verdict: null,
+    verdict: existing?.verdict ?? null,
   };
 }
 
-/** Anomaly WebSocket adds newly detected anomalies to the table. */
+/**
+ * Anomaly WebSocket upserts by assetId (stable live id).
+ * Re-detections for the same asset update the existing row instead of
+ * creating timestamped duplicate ghosts.
+ */
 export function appendLiveAnomalyFromWebSocket(
   anomalies: Anomaly[],
   message: AnomalyWebSocketMessage,
@@ -81,8 +96,21 @@ export function appendLiveAnomalyFromWebSocket(
     return anomalies;
   }
 
-  const newAnomaly = createAnomalyFromWebSocket(message);
-  upsertLiveAnomaly(newAnomaly);
+  const assetId = message.asset_id ?? "unknown";
+  const existingInList = anomalies.find(
+    (item) => item.source === "live" && item.assetId === assetId,
+  );
+  const existing = existingInList ?? findStoredLiveByAssetId(assetId);
+  const next = createAnomalyFromWebSocket(message, existing ?? undefined);
 
-  return [newAnomaly, ...anomalies];
+  pruneDuplicateLiveRowsForAsset(assetId, next.id);
+  upsertLiveAnomaly(next);
+
+  const withoutAssetLive = anomalies.filter(
+    (item) =>
+      item.id !== next.id &&
+      !(item.source === "live" && item.assetId === assetId),
+  );
+
+  return [next, ...withoutAssetLive];
 }
