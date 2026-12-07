@@ -2,10 +2,20 @@ import type { Anomaly } from "@/types/anomaly";
 
 const STORAGE_PREFIX = "anomaly:";
 const ALIAS_PREFIX = "anomaly-alias:";
+/** Authoritative review record. Survives hist refetch and live-id replacement. */
+const VERDICT_PREFIX = "verdict:";
+
+type PersistedVerdict = {
+  anomalyId: string;
+  assetId: string;
+  sessionId: string;
+  verdict: "accepted" | "rejected";
+};
 
 const memoryStore = new Map<string, Anomaly>();
 /** Maps superseded live ids → canonical hist / stable ids. */
 const idAliases = new Map<string, string>();
+const verdictLedger = new Map<string, PersistedVerdict>();
 const listeners = new Set<() => void>();
 
 function storageKey(id: string): string {
@@ -45,14 +55,110 @@ function hydrateAliasFromStorage(id: string): string | undefined {
   return sessionStorage.getItem(aliasStorageKey(id)) ?? undefined;
 }
 
-function hydrateAllFromStorage(): void {
+function verdictStorageKey(id: string): string {
+  return `${VERDICT_PREFIX}${id}`;
+}
+
+function hydrateVerdictLedger(): void {
   if (typeof window === "undefined") {
     return;
   }
 
   for (let i = 0; i < sessionStorage.length; i += 1) {
     const key = sessionStorage.key(i);
+    if (!key?.startsWith(VERDICT_PREFIX)) {
+      continue;
+    }
+
+    const raw = sessionStorage.getItem(key);
+    if (!raw) continue;
+
+    try {
+      const record = JSON.parse(raw) as PersistedVerdict;
+      if (record?.anomalyId && record.verdict) {
+        verdictLedger.set(record.anomalyId, record);
+      }
+    } catch {
+      // Ignore corrupt ledger rows; they must not wipe anomaly blobs.
+    }
+  }
+}
+
+function writeVerdictRecord(record: PersistedVerdict): void {
+  verdictLedger.set(record.anomalyId, record);
+
+  if (typeof window !== "undefined") {
+    sessionStorage.setItem(
+      verdictStorageKey(record.anomalyId),
+      JSON.stringify(record),
+    );
+  }
+}
+
+function rekeyVerdict(fromId: string, toId: string): void {
+  hydrateVerdictLedger();
+  const record = verdictLedger.get(fromId);
+  if (!record || fromId === toId) {
+    return;
+  }
+
+  writeVerdictRecord({ ...record, anomalyId: toId });
+  verdictLedger.delete(fromId);
+
+  if (typeof window !== "undefined") {
+    sessionStorage.removeItem(verdictStorageKey(fromId));
+  }
+}
+
+function findPersistedVerdict(anomaly: Anomaly): PersistedVerdict | undefined {
+  hydrateVerdictLedger();
+
+  const resolvedId = resolveAnomalyId(anomaly.id);
+  const byId =
+    verdictLedger.get(resolvedId) ?? verdictLedger.get(anomaly.id);
+  if (byId) {
+    return byId;
+  }
+
+  const sessionId = anomaly.sessionId?.trim();
+  if (!sessionId) {
+    return undefined;
+  }
+
+  return Array.from(verdictLedger.values()).find(
+    (record) => record.sessionId === sessionId,
+  );
+}
+
+/** Ledger wins over anomaly blobs and anomaly_hist. Reviewed rows stay read-only. */
+function applyVerdictLedger(anomaly: Anomaly): Anomaly {
+  const record = findPersistedVerdict(anomaly);
+  if (!record) {
+    return anomaly;
+  }
+
+  return {
+    ...anomaly,
+    verdict: record.verdict,
+    sessionId: record.sessionId || anomaly.sessionId,
+    source: "history",
+  };
+}
+
+function hydrateAllFromStorage(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  hydrateVerdictLedger();
+
+  for (let i = 0; i < sessionStorage.length; i += 1) {
+    const key = sessionStorage.key(i);
     if (!key) continue;
+
+    if (key.startsWith(VERDICT_PREFIX)) {
+      continue;
+    }
 
     if (key.startsWith(ALIAS_PREFIX)) {
       const fromId = key.slice(ALIAS_PREFIX.length);
@@ -106,6 +212,7 @@ export function setAnomalyIdAlias(fromId: string, toId: string): void {
   }
 
   idAliases.set(fromId, toId);
+  rekeyVerdict(fromId, toId);
 
   if (typeof window !== "undefined") {
     sessionStorage.setItem(aliasStorageKey(fromId), toId);
@@ -136,12 +243,13 @@ export function upsertLiveAnomaly(anomaly: Anomaly): void {
 
 export function getLiveAnomalyById(id: string): Anomaly | undefined {
   const resolved = resolveAnomalyId(id);
-  return (
+  const stored =
     memoryStore.get(resolved) ??
     hydrateFromStorage(resolved) ??
     memoryStore.get(id) ??
-    hydrateFromStorage(id)
-  );
+    hydrateFromStorage(id);
+
+  return stored ? applyVerdictLedger(stored) : undefined;
 }
 
 export function findStoredLiveByAssetId(assetId: string): Anomaly | undefined {
@@ -178,7 +286,7 @@ export function pruneDuplicateLiveRowsForAsset(
 /** All client-persisted anomalies (live detections + local verdict updates). */
 export function listStoredAnomalies(): Anomaly[] {
   hydrateAllFromStorage();
-  return Array.from(memoryStore.values());
+  return Array.from(memoryStore.values()).map(applyVerdictLedger);
 }
 
 /**
@@ -203,6 +311,12 @@ export function markAnomalyReviewed(
     source: "history",
   };
 
+  writeVerdictRecord({
+    anomalyId: updated.id,
+    assetId: updated.assetId,
+    sessionId: updated.sessionId,
+    verdict,
+  });
   upsertLiveAnomaly(updated);
 
   if (anomalyId !== current.id) {
@@ -276,13 +390,13 @@ export function mergeHistoryWithStore(history: Anomaly[]): Anomaly[] {
       setAnomalyIdAlias(stored.id, histItem.id);
     }
 
-    const reconciled: Anomaly = {
+    const reconciled = applyVerdictLedger({
       ...histItem,
       reasoningEvent: stored.reasoningEvent ?? histItem.reasoningEvent,
       sessionId: stored.sessionId?.trim() || histItem.sessionId || "",
       verdict: stored.verdict?.trim() || histItem.verdict,
       source: "history",
-    };
+    });
 
     upsertLiveAnomaly(reconciled);
     return reconciled;
@@ -293,11 +407,18 @@ export function mergeHistoryWithStore(history: Anomaly[]): Anomaly[] {
   }
 
   const historyIds = new Set(merged.map((item) => item.id));
-  const liveOnly = Array.from(memoryStore.values()).filter(
-    (item) => item.source === "live" && !historyIds.has(item.id),
-  );
+  const withLedger = merged.map((item) => {
+    const overlaid = applyVerdictLedger(item);
+    if (overlaid.verdict !== item.verdict) {
+      upsertLiveAnomaly(overlaid);
+    }
+    return overlaid;
+  });
+  const liveOnly = Array.from(memoryStore.values())
+    .filter((item) => item.source === "live" && !historyIds.has(item.id))
+    .map(applyVerdictLedger);
 
-  return [...liveOnly, ...merged];
+  return [...liveOnly, ...withLedger];
 }
 
 export function subscribeToAnomalies(listener: () => void): () => void {

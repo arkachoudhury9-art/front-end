@@ -72,21 +72,13 @@ export async function fetchAnomaliesClient(): Promise<AnomaliesResult> {
       : await fetchAnomalyHistFromApi();
 
     const history = mapApiAnomaliesToUi(response?.anomalies);
+    // Merge reapplies the persisted verdict ledger, so a hist payload with
+    // verdict: null cannot clear a review already stored for that session.
     const anomalies = mergeHistoryWithStore(history);
 
-    // Seed store with history rows so Accept/Reject can always upsert by id.
     history.forEach((anomaly) => {
-      const existing = getLiveAnomalyById(anomaly.id);
-      if (!existing) {
+      if (!getLiveAnomalyById(anomaly.id)) {
         upsertLiveAnomaly(anomaly);
-      } else if (existing.verdict?.trim()) {
-        // Keep reviewed local state over raw hist until backend catches up.
-        upsertLiveAnomaly({
-          ...anomaly,
-          ...existing,
-          source: "history",
-          verdict: existing.verdict,
-        });
       }
     });
 
@@ -207,5 +199,11 @@ export async function updateAnomalyEventClient(
     sessionId,
   );
 
-  logClient("anomaly/event/update", "persisted local verdict", reviewed);
+  if (!reviewed?.verdict) {
+    throw new Error(
+      "Verdict was accepted by the API but was not persisted locally.",
+    );
+  }
+
+  logClient("anomaly/event/update", "persisted verdict ledger", reviewed);
 }
