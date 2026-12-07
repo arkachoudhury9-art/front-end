@@ -2,8 +2,10 @@
 
 import { useEffect, useState } from "react";
 
-const PICA_MESSAGES = [''
-];
+const PICA_MESSAGES = ["PICA is monitoring",
+  "PICA is detecting anomalies",
+  "PICA is processing sensor data",
+  "PICA is evaluating patterns"];
 
 const INTERVAL_MS = 500;
 
