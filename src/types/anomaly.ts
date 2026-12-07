@@ -59,6 +59,41 @@ export function canViewAnomalySolution(anomaly: Anomaly): boolean {
   return canReviewAnomaly(anomaly) || hasHistoryVerdict(anomaly);
 }
 
+/**
+ * Shared gate for Accept/Reject. Callers must pass this before posting
+ * or persisting a verdict. A blank session must not be stored locally,
+ * or the list becomes read-only while the backend never records it.
+ */
+export function assertCanSubmitReview(
+  anomaly: Anomaly | undefined,
+  sessionId: string,
+  verdict: string,
+): void {
+  if (verdict !== "accepted" && verdict !== "rejected") {
+    throw new Error("Verdict must be accepted or rejected.");
+  }
+
+  if (!anomaly) {
+    throw new Error("Anomaly not found. Verdict was not saved.");
+  }
+
+  if (hasHistoryVerdict(anomaly)) {
+    throw new Error("This anomaly already has a final verdict.");
+  }
+
+  if (!canReviewAnomaly(anomaly)) {
+    throw new Error(
+      "Review is not allowed until the anomaly is detected or AI reasoning is available.",
+    );
+  }
+
+  if (!sessionId.trim()) {
+    throw new Error(
+      "Missing session id. Verdict was not saved.",
+    );
+  }
+}
+
 export type AnomalyDataSource = "api" | "mock";
 
 export type AnomaliesResult = {

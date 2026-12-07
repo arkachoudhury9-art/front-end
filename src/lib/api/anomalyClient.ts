@@ -16,7 +16,11 @@ import {
   upsertLiveAnomaly,
 } from "@/lib/store/anomalyStore";
 import type { AnomalyHistResponse } from "@/types/api";
-import type { AnomaliesResult, Anomaly } from "@/types/anomaly";
+import {
+  assertCanSubmitReview,
+  type AnomaliesResult,
+  type Anomaly,
+} from "@/types/anomaly";
 
 async function fetchAnomalyHistFromApi(): Promise<AnomalyHistResponse> {
   logClient("anomaly_hist", "request", {
@@ -152,15 +156,24 @@ export type AnomalyEventUpdatePayload = {
 export async function updateAnomalyEventClient(
   payload: AnomalyEventUpdatePayload,
 ): Promise<void> {
+  const anomaly = getLiveAnomalyById(payload.anomalyId);
+  const sessionId =
+    payload.sessionId.trim() ||
+    anomaly?.reasoningEvent?.session_id?.trim() ||
+    anomaly?.sessionId?.trim() ||
+    "";
+
+  assertCanSubmitReview(anomaly, sessionId, payload.verdict);
+
   const body = {
-    sessionId: payload.sessionId,
+    sessionId,
     verdict: payload.verdict,
   };
 
   logClient("anomaly/event/update", "request", {
     method: "POST",
     url: ANOMALY_EVENT_UPDATE_ENDPOINT,
-    body: payload,
+    body,
   });
 
   if (!USE_MOCK_API) {
@@ -191,7 +204,7 @@ export async function updateAnomalyEventClient(
   const reviewed = markAnomalyReviewed(
     payload.anomalyId,
     payload.verdict,
-    payload.sessionId,
+    sessionId,
   );
 
   logClient("anomaly/event/update", "persisted local verdict", reviewed);
